@@ -1,0 +1,283 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
+
+env:
+  SDL_TAG: release-3.2.14
+  APP_ID: com.starforge.app
+  APP_NAME: Star Forge
+  ABIS: arm64-v8a
+  KEY_ALIAS: starforge
+  KEY_PASSWORD: starforge
+  KEYSTORE_PASSWORD: starforge
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK, NDK and CMake
+        run: |
+          sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;34.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Check input files
+        run: |
+          test -f starforge.cpp || { echo "starforge.cpp not found in the repository root"; exit 1; }
+          test -f icon.png || { echo "icon.png not found in the repository root"; exit 1; }
+
+      - name: Download SDL3
+        run: |
+          mkdir -p android-build/app/jni
+          git clone --depth 1 --branch "$SDL_TAG" https://github.com/libsdl-org/SDL.git android-build/app/jni/SDL
+
+      - name: Create Android project
+        run: |
+          set -e
+          cd android-build
+          mkdir -p app/jni/src app/src/main/res/values app/src/main/java
+
+          cp -r app/jni/SDL/android-project/app/src/main/java/. app/src/main/java/
+          cp ../starforge.cpp app/jni/src/starforge.cpp
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "StarForge"
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          def abis = (System.getenv('ABIS') ?: 'arm64-v8a').split(',').collect { it.trim() }
+
+          android {
+              namespace 'org.libsdl.app'
+              compileSdk 35
+              ndkVersion '27.2.12479018'
+
+              defaultConfig {
+                  applicationId System.getenv('APP_ID') ?: 'com.starforge.app'
+                  minSdk 21
+                  targetSdk 35
+                  versionCode Integer.parseInt(System.getenv('VERSION_CODE') ?: '1')
+                  versionName "1.0." + (System.getenv('VERSION_CODE') ?: '1')
+                  resValue "string", "app_name", System.getenv('APP_NAME') ?: 'Star Forge'
+                  externalNativeBuild {
+                      cmake {
+                          arguments '-DANDROID_STL=c++_static'
+                          abiFilters(*abis)
+                      }
+                  }
+              }
+
+              signingConfigs {
+                  starforge {
+                      storeFile file(System.getenv('KEYSTORE_FILE'))
+                      storePassword System.getenv('KEYSTORE_PASSWORD')
+                      keyAlias System.getenv('KEY_ALIAS')
+                      keyPassword System.getenv('KEY_PASSWORD')
+                      storeType 'pkcs12'
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                      signingConfig signingConfigs.starforge
+                  }
+              }
+
+              externalNativeBuild {
+                  cmake {
+                      path 'jni/CMakeLists.txt'
+                      version '3.22.1'
+                  }
+              }
+
+              lint {
+                  abortOnError false
+                  checkReleaseBuilds false
+              }
+          }
+          EOF
+
+          cat > app/jni/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          project(StarForge LANGUAGES C CXX)
+          add_subdirectory(SDL)
+          add_subdirectory(src)
+          EOF
+
+          cat > app/jni/src/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          project(StarForgeApp LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          add_library(main SHARED starforge.cpp)
+          target_link_libraries(main PRIVATE SDL3::SDL3)
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              android:installLocation="auto">
+
+              <uses-feature android:glEsVersion="0x00020000" />
+              <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+
+              <application
+                  android:label="@string/app_name"
+                  android:icon="@mipmap/ic_launcher"
+                  android:allowBackup="true"
+                  android:hardwareAccelerated="true"
+                  android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+
+                  <activity
+                      android:name="org.libsdl.app.SDLActivity"
+                      android:label="@string/app_name"
+                      android:alwaysRetainTaskState="true"
+                      android:launchMode="singleInstance"
+                      android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+                      android:preferMinimalPostProcessing="true"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+      - name: Generate launcher icons
+        run: |
+          python -m pip install --quiet pillow
+          python - <<'PY'
+          import os
+          from PIL import Image
+
+          src = Image.open('icon.png').convert('RGBA')
+          bg = src.getpixel((2, 2))
+          res = 'android-build/app/src/main/res'
+          densities = {'mdpi': 1, 'hdpi': 1.5, 'xhdpi': 2, 'xxhdpi': 3, 'xxxhdpi': 4}
+          for name, k in densities.items():
+              d = os.path.join(res, 'mipmap-' + name)
+              os.makedirs(d, exist_ok=True)
+              legacy = round(48 * k)
+              src.resize((legacy, legacy), Image.NEAREST).save(os.path.join(d, 'ic_launcher.png'))
+              canvas = round(108 * k)
+              inner = round(canvas * 0.60)
+              fg = Image.new('RGBA', (canvas, canvas), (0, 0, 0, 0))
+              offset = (canvas - inner) // 2
+              fg.paste(src.resize((inner, inner), Image.NEAREST), (offset, offset))
+              fg.save(os.path.join(d, 'ic_launcher_foreground.png'))
+          v26 = os.path.join(res, 'mipmap-anydpi-v26')
+          os.makedirs(v26, exist_ok=True)
+          with open(os.path.join(v26, 'ic_launcher.xml'), 'w') as f:
+              f.write('<?xml version="1.0" encoding="utf-8"?>\n'
+                      '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+                      '    <background android:drawable="@color/ic_launcher_background"/>\n'
+                      '    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>\n'
+                      '</adaptive-icon>\n')
+          vals = os.path.join(res, 'values')
+          os.makedirs(vals, exist_ok=True)
+          with open(os.path.join(vals, 'colors.xml'), 'w') as f:
+              f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
+                      '    <color name="ic_launcher_background">#%02X%02X%02X</color>\n</resources>\n' % bg[:3])
+          PY
+
+      - name: Prepare signing key
+        run: |
+          if [ -f starforge.p12 ]; then
+            cp starforge.p12 android-build/signing.p12
+            echo "Using starforge.p12 from the repository"
+          else
+            echo "starforge.p12 not found: generating a temporary key (updates will not install over older builds)"
+            keytool -genkeypair -keystore android-build/signing.p12 -storetype PKCS12 \
+              -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 36500 \
+              -storepass "$KEYSTORE_PASSWORD" -keypass "$KEY_PASSWORD" -dname "CN=Star Forge"
+          fi
+
+      - name: Build APK
+        env:
+          KEYSTORE_FILE: ${{ github.workspace }}/android-build/signing.p12
+          VERSION_CODE: ${{ github.run_number }}
+        run: |
+          gradle -p android-build assembleRelease --stacktrace
+          mkdir -p dist
+          cp android-build/app/build/outputs/apk/release/app-release.apk dist/StarForge.apk
+          ls -la dist
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StarForge-apk
+          path: dist/StarForge.apk
+          if-no-files-found: error
+
+      - name: Publish release with the APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Star Forge (latest build)
+          body: Latest automatic build. Download StarForge.apk below and install it on your Android phone.
+          files: dist/StarForge.apk
+          
